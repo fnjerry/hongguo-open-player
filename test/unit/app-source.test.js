@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const appSource = require('../../src/server/native/app-source');
+const { getPlaybackDevice } = require('../../src/server/native/playback-device');
 
 function mockEntry(vid) {
   return {
@@ -545,6 +546,92 @@ test('fetchAppPlayUrl does not invoke openhongguo fallback on request cancellati
     openhongguoSource.fetchOpenhongguoPlayUrl = originalOpenhongguoPlay;
     appSource.requestJson = originalRequest;
     appSource.clearEntryCache();
+    getPlaybackDevice.reset();
+  }
+});
+function mockDetailResponse(seriesId) {
+  return {
+    code: 0,
+    data: {
+      video_data: {
+        series_id: seriesId,
+        series_title: '测试短剧',
+        series_cover: 'https://img.example.com/cover.jpg',
+        episode_cnt: 2,
+        video_list: [
+          { vid: '7711111111111111001', vid_index: 1, title: '第1集', series_id: seriesId },
+          { vid: '7711111111111111002', vid_index: 2, title: '第2集', series_id: seriesId },
+        ],
+      },
+    },
+  };
+}
+
+test('fetchAppEpisodeList parses video_detail with signed POST and guarded large ids', async () => {
+  const originalRequest = appSource.requestJson;
+  const detailCalls = [];
+  appSource.requestJson = async (url, options) => {
+    if (url.includes('device_register')) {
+      return { code: 0, device_id: '700000000000000001', install_id: '700000000000000002', cdid: '00000000-0000-4000-8000-000000000001' };
+    }
+    detailCalls.push({ url, options });
+    return mockDetailResponse('7711111111111111000');
+  };
+  try {
+    const result = await appSource.fetchAppEpisodeList('7711111111111111000', { deadline: Date.now() + 5000 });
+    assert.equal(result.source, 'app');
+    assert.equal(result.series_title, '测试短剧');
+    assert.equal(result.episodes.length, 2);
+    assert.equal(result.episodes[0].vid, '7711111111111111001');
+    assert.equal(result.episodes[1].vid_index, 2);
+    assert.equal(detailCalls.length, 1);
+    assert.ok(detailCalls[0].url.includes('/novel/player/video_detail/v1/'));
+    assert.equal(detailCalls[0].options.method, 'POST');
+    assert.equal(detailCalls[0].options.headers['Content-Encoding'], 'gzip');
+    assert.ok(detailCalls[0].options.headers['x-medusa']);
+    assert.deepEqual(detailCalls[0].options.jsonGuardKeys, ['series_id', 'vid']);
+  } finally {
+    appSource.requestJson = originalRequest;
+    getPlaybackDevice.reset();
+  }
+});
+
+test('fetchAppEpisodeList retries once on EMPTY_RESPONSE', async () => {
+  const originalRequest = appSource.requestJson;
+  let detailCalls = 0;
+  appSource.requestJson = async (url) => {
+    if (url.includes('device_register')) {
+      return { code: 0, device_id: '700000000000000003', install_id: '700000000000000004', cdid: '00000000-0000-4000-8000-000000000002' };
+    }
+    detailCalls += 1;
+    if (detailCalls === 1) throw Object.assign(new Error('empty'), { code: 'EMPTY_RESPONSE' });
+    return mockDetailResponse('7711111111111111000');
+  };
+  try {
+    const result = await appSource.fetchAppEpisodeList('7711111111111111000', { deadline: Date.now() + 5000 });
+    assert.equal(result.episodes.length, 2);
+    assert.equal(detailCalls, 2);
+  } finally {
+    appSource.requestJson = originalRequest;
+    getPlaybackDevice.reset();
+  }
+});
+
+test('fetchAppEpisodeList rejects mismatched series and incomplete episode lists', async () => {
+  const originalRequest = appSource.requestJson;
+  appSource.requestJson = async (url) => {
+    if (url.includes('device_register')) {
+      return { code: 0, device_id: '700000000000000005', install_id: '700000000000000006', cdid: '00000000-0000-4000-8000-000000000003' };
+    }
+    return mockDetailResponse('7711111111111111999');
+  };
+  try {
+    await assert.rejects(
+      appSource.fetchAppEpisodeList('7711111111111111000', { deadline: Date.now() + 5000 }),
+      error => error.code === 'INVALID_RESPONSE'
+    );
+  } finally {
+    appSource.requestJson = originalRequest;
     getPlaybackDevice.reset();
   }
 });
