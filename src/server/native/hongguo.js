@@ -257,6 +257,13 @@ async function fetchEpisodeListFromWeb(seriesId, deadline = 0) {
   }
 }
 
+// App 详情接口使用本项目已注册的匿名 App 设备，不依赖 openhongguo 的匿名通道。
+// 独立预算：前序通道耗时不应压缩最后一条降级路径。
+function fetchAppDetailEpisodeList(seriesId) {
+  const { fetchAppEpisodeList } = require('./app-source');
+  return fetchAppEpisodeList(seriesId, { deadline: Date.now() + 9000 });
+}
+
 async function fetchEpisodeListFresh(seriesId, { deadline = 0 } = {}) {
   const { fetchOpenhongguoEpisodeList } = require('./openhongguo-source');
   if (webOpaqueUntil > Date.now()) {
@@ -265,16 +272,21 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0 } = {}) {
     } catch (openError) {
       logger.warn('HongguoNative', `openhongguo 冷却直通未命中，回试官网通道: seriesId=${seriesId}, 原因: ${openError.message}`);
       try {
-        return await fetchEpisodeListFromWeb(seriesId, deadline);
+        return await (module.exports.fetchEpisodeListFromWeb || fetchEpisodeListFromWeb)(seriesId, deadline);
       } catch (webErr) {
-        throw new Error(`获取分集失败：openhongguo 通道（${openError.message}），官网数据源（${webErr.message}）`);
+        logger.warn('HongguoNative', `官网通道回试未命中，降级至 App 详情: seriesId=${seriesId}, 原因: ${webErr.message}`);
+        try {
+          return await (module.exports.fetchAppDetailEpisodeList || fetchAppDetailEpisodeList)(seriesId);
+        } catch (appErr) {
+          throw new Error(`获取分集失败：openhongguo 通道（${openError.message}），官网数据源（${webErr.message}），App 详情（${appErr.message}）`);
+        }
       }
     }
   }
 
   let webError;
   try {
-    return await fetchEpisodeListFromWeb(seriesId, deadline);
+    return await (module.exports.fetchEpisodeListFromWeb || fetchEpisodeListFromWeb)(seriesId, deadline);
   } catch (error) {
     webError = error;
     if (error?.code === 'WEB_OPAQUE_VIDS') {
@@ -286,7 +298,13 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0 } = {}) {
     return await fetchOpenhongguoEpisodeList(seriesId);
   } catch (fallbackError) {
     logger.error('HongguoNative', `openhongguo 分集降级失败: seriesId=${seriesId}, code=${fallbackError?.code || 'UNKNOWN'}, msg=${fallbackError?.message || ''}`);
-    throw new Error(`获取分集失败：官网数据源（${webError.message}），openhongguo 通道（${fallbackError.message}）`);
+    logger.warn('HongguoNative', `降级至 App 详情通道: seriesId=${seriesId}`);
+    try {
+      return await (module.exports.fetchAppDetailEpisodeList || fetchAppDetailEpisodeList)(seriesId);
+    } catch (appErr) {
+      logger.error('HongguoNative', `App 详情分集降级失败: seriesId=${seriesId}, code=${appErr?.code || 'UNKNOWN'}, msg=${appErr?.message || ''}`);
+      throw new Error(`获取分集失败：官网数据源（${webError.message}），openhongguo 通道（${fallbackError.message}），App 详情（${appErr.message}）`);
+    }
   }
 }
 
@@ -788,7 +806,9 @@ function assertUnencryptedMp4(data) {
 
 module.exports = {
   fetchEpisodeList,
+  fetchEpisodeListFresh,
   fetchEpisodeListFromWeb,
+  fetchAppDetailEpisodeList,
   parseEpisodeListHtml,
   resetWebEpisodeCooldownForTest,
   deriveKey,
