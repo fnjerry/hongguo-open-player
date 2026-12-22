@@ -1,0 +1,185 @@
+name: Mirror large release assets
+on:
+  workflow_dispatch:
+    inputs:
+      max_assets:
+        description: 'Max assets to copy this run (0 = all; idempotent, safe to re-run)'
+        required: false
+        default: '0'
+      offset:
+        description: 'Skip the first N missing assets, so long runs can be paged'
+        required: false
+        default: '0'
+      shards:
+        description: 'Parallel shard count (each shard takes a disjoint slice)'
+        required: false
+        default: '4'
+concurrency:
+  group: hongguo-asset-mirror
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    strategy:
+      # The upstream corpus is ~63 GiB across 518 assets of 100+ MiB each.
+      # A single serial runner would need roughly 3 hours of uninterrupted
+      # upload time and sits right at the timeout limit, so the missing
+      # assets are split across parallel runners. Each shard owns a
+      # disjoint slice (index % shards), so no two runners touch the same
+      # asset and no coordination is needed between them.
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Mirror missing large assets from upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: zfdang/hongguo-open-player
+          FORK: fnjerry/hongguo-open-player
+          MIN_BYTES: 104857600
+          MAX_ASSETS: ${{ inputs.max_assets || '0' }}
+          OFFSET: ${{ inputs.offset || '0' }}
+          SHARD: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ inputs.shards || '4' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, urllib.request, urllib.parse
+          API = 'https://api.github.com'
+          UP = os.environ['UPSTREAM']
+          FORK = os.environ['FORK']
+          TOK = os.environ['GH_TOKEN']
+          H = {'Accept': 'application/vnd.github+json',
+               'User-Agent': 'hongguo-asset-mirror',
+               'Authorization': 'Bearer ' + TOK}
+          MINB = int(os.environ.get('MIN_BYTES', '104857600'))
+          SHARD = int(os.environ.get('SHARD', '0'))
+          SHARD_TOTAL = max(1, int(os.environ.get('SHARD_TOTAL', '1')))
+
+          def call(url, method='GET'):
+              req = urllib.request.Request(url, headers=H, method=method)
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  body = r.read()
+              return json.loads(body) if body else {}
+
+          def paged(path):
+              out, page = [], 1
+              # A path may be relative (prefixed with the API root) or an
+              # absolute URL such as assets_url, which already contains the
+              # host. Prefixing an absolute URL with API would corrupt it.
+              base = path if path.startswith('http') else API + path
+              while True:
+                  sep = '&' if '?' in base else '?'
+                  chunk = call(base + sep + 'per_page=100&page=%d' % page)
+                  out += chunk
+                  if len(chunk) < 100:
+                      break
+                  page += 1
+              return out
+
+          upstream = paged('/repos/%s/releases' % UP)
+          fork = paged('/repos/%s/releases' % FORK)
+
+          def assets_of(rel):
+              # The release list endpoint embeds only a truncated asset
+              # preview, so the full list must come from assets_url. Without
+              # this, "have" is under-counted and every run re-uploads assets
+              # that are already present.
+              url = rel.get('assets_url')
+              if not url:
+                  return rel.get('assets', [])
+              return paged(url)
+
+          for r in upstream:
+              r['assets'] = assets_of(r)
+          for r in fork:
+              r['assets'] = assets_of(r)
+          by_tag = {r['tag_name']: r for r in fork}
+          print('UPSTREAM_RELEASES', len(upstream), 'FORK_RELEASES', len(fork),
+                'SHARD', SHARD, '/', SHARD_TOTAL, flush=True)
+
+          # Collect the full list of missing large assets FIRST, then hand
+          # each shard a disjoint slice by index. Slicing on the global list
+          # (rather than per release) keeps the shards evenly balanced even
+          # though the newest releases carry more assets than the old ones.
+          todo = []
+          for r in upstream:
+              tag = r['tag_name']
+              f = by_tag.get(tag)
+              if not f:
+                  print('NO_FORK_RELEASE', tag, flush=True)
+                  continue
+              # Remove half-uploaded placeholders left by interrupted runs.
+              for a in f.get('assets', []):
+                  if a.get('state', 'uploaded') != 'uploaded':
+                      try:
+                          call(API + '/repos/%s/releases/assets/%s' % (FORK, a['id']), 'DELETE')
+                          print('CLEARED_STARTER', tag, a['name'], flush=True)
+                      except Exception as e:
+                          print('CLEAR_FAILED', a['name'], e, flush=True)
+              have = {a['name'] for a in f.get('assets', [])
+                      if a.get('state', 'uploaded') == 'uploaded'}
+              for a in r.get('assets', []):
+                  if a['name'] in have or a['size'] < MINB:
+                      continue
+                  todo.append((tag, f['id'], a))
+          print('MISSING_TOTAL', len(todo), flush=True)
+          mine = [t for i, t in enumerate(todo) if i % SHARD_TOTAL == SHARD]
+          print('MISSING_SHARD', len(mine), flush=True)
+
+          cap = int(os.environ.get('MAX_ASSETS') or 0)
+          offset = int(os.environ.get('OFFSET') or 0)
+          skipped = 0
+          done = 0
+          for tag, rel_id, a in mine:
+              if cap and done >= cap:
+                  print('CAP_REACHED', done, flush=True)
+                  break
+              # Paging: the first OFFSET missing assets are left to a
+              # previous run, so a long mirror can be split into chunks.
+              if skipped < offset:
+                  skipped += 1
+                  print('OFFSET_SKIP', tag, a['name'], flush=True)
+                  continue
+              print('MIRROR', tag, a['name'], a['size'], flush=True)
+              req = urllib.request.Request(
+                  a['browser_download_url'],
+                  headers={'User-Agent': 'hongguo-asset-mirror'})
+              fn = '/tmp/asset.bin'
+              try:
+                  with urllib.request.urlopen(req, timeout=900) as src, open(fn, 'wb') as dst:
+                      while True:
+                          buf = src.read(1 << 20)
+                          if not buf:
+                              break
+                          dst.write(buf)
+              except Exception as e:
+                  print('DOWNLOAD_FAILED', tag, a['name'], e, flush=True)
+                  if os.path.exists(fn):
+                      os.remove(fn)
+                  continue
+              got = os.path.getsize(fn)
+              if got != a['size']:
+                  print('SIZE_MISMATCH', got, a['size'], flush=True)
+                  os.remove(fn)
+                  continue
+              url = ('https://uploads.github.com/repos/%s/releases/%s/assets?name=%s'
+                     % (FORK, rel_id, urllib.parse.quote(a['name'])))
+              p = subprocess.run(
+                  ['curl', '-sS', '-f', '-X', 'POST',
+                   '-H', 'Authorization: Bearer ' + TOK,
+                   '-H', 'Content-Type: ' + (a.get('content_type') or 'application/octet-stream'),
+                   '--data-binary', '@' + fn, '-w', '\n__HTTP__%{http_code}',
+                   '--max-time', '1200', url],
+                  capture_output=True, text=True, timeout=1300)
+              tail = (p.stdout or '')[-200:] + (p.stderr or '')[-200:]
+              print('UPLOAD_RC', p.returncode, 'TAIL', tail.replace('\n', ' '), flush=True)
+              if p.returncode == 0 and '__HTTP__201' in (p.stdout or ''):
+                  done += 1
+              else:
+                  print('UPLOAD_NOT_CONFIRMED', tag, a['name'], flush=True)
+              os.remove(fn)
+          print('DONE mirrored=%d skipped=%d' % (done, skipped), flush=True)
+          PY
