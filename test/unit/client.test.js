@@ -841,6 +841,114 @@ test('fullscreen auto-hide: controls hide when idle while playing, awaken on int
   assert.equal(bodyClasses.has('hide-cursor'), false);
 });
 
+test('auto-advance keeps hidden controls hidden until real user interaction (state lock, no time window)', async () => {
+  let timerFn = null;
+  let timerMs = 0;
+  const bodyClasses = new Set();
+  const state = client(async () => response([]), {
+    setTimeout: (fn, ms) => { timerFn = fn; timerMs = ms; return 123; },
+    clearTimeout: () => { timerFn = null; },
+    document: {
+      fullscreenElement: null,
+      documentElement: { classList: { add() {} } },
+      body: {
+        classList: {
+          add: cls => bodyClasses.add(cls),
+          remove: cls => bodyClasses.delete(cls),
+          toggle: (cls, val) => { if (val) bodyClasses.add(cls); else bodyClasses.delete(cls); },
+          contains: cls => bodyClasses.has(cls)
+        }
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector: () => null
+    }
+  });
+  state.activeEpisodes.value = [
+    { vid: 'v1', vid_index: 1 },
+    { vid: 'v2', vid_index: 2 }
+  ];
+  state.activeSeries.value = { series_id: 's', total: 100 };
+  state.activeEpisodeIndex.value = 1;
+  state.isFullscreen.value = true;
+  state.isPlaying.value = true;
+  const video = { duration: 120, currentTime: 118, buffered: { length: 0 }, paused: false,
+    pause() {}, play() { return Promise.resolve(); } };
+  state.videoEl.value = video;
+
+  // 全屏空闲后控件隐藏
+  state.resetControlsTimer();
+  timerFn();
+  assert.equal(state.isControlsHidden.value, true);
+  assert.equal(bodyClasses.has('hide-cursor'), true);
+
+  // 自动连播：本集结束自动切到下一集并上锁
+  state.onEnded({ target: video });
+  assert.equal(state.activeEpisodeIndex.value, 2);
+  state.onPlay({ target: video });
+  assert.equal(state.isControlsHidden.value, true, '自动连播切集不应弹出控件');
+  // 切集时新 video 挂载派发的合成 pointermove/mousemove -> resetControlsTimer
+  state.resetControlsTimer();
+  assert.equal(state.isControlsHidden.value, true, '自动连播切集后的合成鼠标事件不应弹出控件');
+  assert.equal(bodyClasses.has('hide-cursor'), true, '隐藏光标状态也应保留');
+  assert.equal(timerMs, 2500, '连播切集后仍需重新安排自动隐藏计时');
+  timerFn();
+  assert.equal(state.isControlsHidden.value, true);
+
+  // 关键回归：切集解密加载慢，play 事件在数秒后才到达——状态锁不应因时间流逝失效。
+  // 这里不再 mock Date.now，因为锁与时间无关；即便流逝任意长时间仍保持隐藏。
+  state.resetControlsTimer();
+  state.onPlay({ target: video });
+  assert.equal(state.isControlsHidden.value, true, '迟到的 play 事件也不应弹出控件（状态锁与时间无关）');
+
+  // 切集间隙旧 video 触发的 pause 同样不应唤醒控件
+  state.activeEpisodeIndex.value = 1;
+  state.onEnded({ target: video });
+  state.onPause({ target: video });
+  assert.equal(state.isControlsHidden.value, true, '切集间隙的 pause 不应唤醒控件');
+
+  // 首个鼠标事件只建立基线，不应被视为用户位移而提前解锁（修复 lastMouseX=-1 误判）
+  state.handleWindowMouseMove({ clientX: 120, clientY: 240 });
+  assert.equal(state.isControlsHidden.value, true, '首个鼠标事件仅建立基线，不应解锁');
+  // 合成事件坐标不变，仍不解锁
+  state.handleWindowMouseMove({ clientX: 120, clientY: 240 });
+  assert.equal(state.isControlsHidden.value, true, '坐标不变的合成鼠标事件不应解锁');
+  // 真实位移（坐标变化）应解锁并唤醒控件，不误伤用户主动交互
+  state.handleWindowMouseMove({ clientX: 160, clientY: 240 });
+  assert.equal(state.isControlsHidden.value, false, '真实鼠标位移应解锁并唤醒控件');
+  assert.equal(bodyClasses.has('hide-cursor'), false);
+
+  // 末集不锁：本集结束后 pause 应正常显示控件
+  state.setControlsHidden(true);
+  state.activeEpisodes.value = [{ vid: 'v1', vid_index: 1 }];
+  state.activeEpisodeIndex.value = 1;
+  state.onEnded({ target: video });
+  state.onPause({ target: video });
+  assert.equal(state.isControlsHidden.value, false, '末集结束应保持原有行为，pause 显示控件');
+
+  // 用户主动切集：无锁时应显示控件
+  state.setControlsHidden(true);
+  state.activeEpisodes.value = [{ vid: 'v1', vid_index: 1 }, { vid: 'v2', vid_index: 2 }];
+  state.switchEpisode({ vid_index: 2 });
+  state.onPlay({ target: video });
+  assert.equal(state.isControlsHidden.value, false, '用户主动切集应显示控件');
+  assert.equal(bodyClasses.has('hide-cursor'), false);
+});
+
+test('episode OSD shows current/total on episode switch and clears afterwards', async () => {
+  let osdTimerFn = null;
+  const state = client(async () => response([]), {
+    setTimeout: (fn, ms) => { if (ms === 2000) { osdTimerFn = fn; return 99; } return 1; },
+    clearTimeout() {}
+  });
+  state.activeSeries.value = { series_id: 's', total: 100 };
+  state.activeEpisodes.value = [{ vid: 'v1', vid_index: 1 }, { vid: 'v2', vid_index: 80 }];
+  state.switchEpisode({ vid_index: 80 });
+  assert.equal(state.episodeOsd.value, '80/100', '切集应显示当前集数/总集数');
+  osdTimerFn();
+  assert.equal(state.episodeOsd.value, '', 'OSD 应在显示后自动清除');
+});
+
 test('theater sidebar toggle button toggles state and updates responsive button UI', () => {
   const state = client(async () => response([]));
   state.mountForTest();
