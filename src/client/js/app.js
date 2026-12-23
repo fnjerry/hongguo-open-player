@@ -124,12 +124,22 @@ const app = createApp({
     let fullscreenExitAt = 0;
     const toastText = ref('');
     const osdMessage = ref('');
-    let toastTimer, osdTimer;
+    // 切集时在画面上方中间短暂显示当前集数（如 80/100），连播隐藏控件时用户仍能看到进度。
+    const episodeOsd = ref('');
+    let toastTimer, osdTimer, episodeOsdTimer;
     const sidebarOpen = ref(true);
     const isScrubbing = ref(false);
     const isFullscreen = ref(false);
     const isControlsHidden = ref(false);
     let controlsHideTimer = null;
+    // 自动连播切集状态锁：切集后保持控件隐藏，直到用户真实交互才解除。
+    // 用布尔锁而非固定时间窗口——短剧切集需解密加载，新 video 的 play 事件可能迟到数秒；
+    // 时间窗口会在 play 到达前过期导致控件弹出，状态锁则与加载耗时无关。
+    let autoAdvanceControlsLocked = false;
+    // 鼠标位置基线：首次收到有效坐标只建立基线，不视为用户位移，
+    // 避免切集时合成事件（坐标为 0,0 或与上次相同）被误判为真实移动而提前解锁。
+    let lastMouseX = -1;
+    let lastMouseY = -1;
     const previewTime = ref(0);
     const previewPercent = ref(0);
     const showPreview = ref(false);
@@ -568,7 +578,22 @@ const app = createApp({
       }
     }
 
-    function handleWindowMouseMove() {
+    function handleWindowMouseMove(event) {
+      // 真实鼠标位移视为用户主动交互，解除连播锁；合成事件（切集时元素替换）坐标不变，不解除。
+      // 首次有效坐标仅建立基线：lastMouseX/Y 为 -1 时若直接判定位移，会把切集后停在播放器上的
+      // 首个鼠标事件误判为用户移动，导致锁被提前解除、播放条弹出。
+      const x = event?.clientX;
+      const y = event?.clientY;
+      if (typeof x === 'number' && typeof y === 'number') {
+        if (lastMouseX < 0 || lastMouseY < 0) {
+          lastMouseX = x;
+          lastMouseY = y;
+        } else if (x !== lastMouseX || y !== lastMouseY) {
+          lastMouseX = x;
+          lastMouseY = y;
+          autoAdvanceControlsLocked = false;
+        }
+      }
       if (isFullscreen.value && isControlsHidden.value) {
         resetControlsTimer();
       }
@@ -578,10 +603,16 @@ const app = createApp({
       clearTimeout(controlsHideTimer);
     }
 
-    function resetControlsTimer() {
-      if (isControlsHidden.value) {
-        setControlsHidden(false);
-      }
+    function lockControlsForAutoAdvance() {
+      autoAdvanceControlsLocked = true;
+    }
+
+    function unlockControls() {
+      autoAdvanceControlsLocked = false;
+    }
+
+    // 仅重置“空闲后自动隐藏”计时器，不改变当前控件显隐状态。
+    function armControlsHideTimer() {
       clearTimeout(controlsHideTimer);
       if (isFullscreen.value && isPlaying.value && !isScrubbing.value) {
         controlsHideTimer = setTimeout(() => {
@@ -590,6 +621,14 @@ const app = createApp({
           }
         }, 2500);
       }
+    }
+
+    function resetControlsTimer() {
+      // 自动连播锁存在期间：只重排自动隐藏计时，不唤醒控件；用户主动操作会先解锁再走到这里。
+      if (isControlsHidden.value && !autoAdvanceControlsLocked) {
+        setControlsHidden(false);
+      }
+      armControlsHideTimer();
     }
     function previewSeek(event) {
       const rect = event.currentTarget.getBoundingClientRect();
@@ -628,9 +667,17 @@ const app = createApp({
       clearTimeout(osdTimer);
       osdTimer = setTimeout(() => { osdMessage.value = ''; }, 1000);
     }
+    function showEpisodeOsd() {
+      const total = activeSeries.value?.total || activeEpisodes.value.length;
+      if (!activeEpisodeIndex.value || !total) return;
+      episodeOsd.value = `${activeEpisodeIndex.value}/${total}`;
+      clearTimeout(episodeOsdTimer);
+      episodeOsdTimer = setTimeout(() => { episodeOsd.value = ''; }, 2000);
+    }
     function fullscreenChanged() {
       const active = Boolean(typeof document !== 'undefined' && document.fullscreenElement);
       isFullscreen.value = active;
+      unlockControls();
       if (!active) {
         fullscreenExitAt = Date.now();
         setControlsHidden(false);
@@ -1615,6 +1662,7 @@ const app = createApp({
 
     function leaveTheater() {
       theaterRequest++;
+      unlockControls();
       saveProgressNow();
       if (videoEl.value && typeof videoEl.value.pause === 'function') videoEl.value.pause();
       resetPlayback();
@@ -1634,6 +1682,9 @@ const app = createApp({
 
     async function openTheater(drama) {
       const request = ++theaterRequest;
+      unlockControls();
+      lastMouseX = -1;
+      lastMouseY = -1;
       lastRequestedDrama = drama;
       if (viewMode.value !== 'theater') {
         catalogScrollTop = window.scrollY || 0;
@@ -1703,6 +1754,7 @@ const app = createApp({
           resumeSec = 0;
         }
         activeEpisodeIndex.value = targetIndex;
+        showEpisodeOsd();
         resetStallWatchdog();
         loadDanmaku();
         // 定位所属分组
@@ -1745,6 +1797,7 @@ const app = createApp({
       streamRefreshTick.value = 0;
       isBuffering.value = true;
       activeEpisodeIndex.value = ep.vid_index;
+      showEpisodeOsd();
       loadDanmaku();
       currentTime.value = 0;
 
@@ -1929,6 +1982,7 @@ const app = createApp({
       notePlaybackProgress();
       // play 事件只代表播放指令生效，不能等同于首帧/元数据已就绪，避免排障时误判。
       reportClientLog('INFO', `播放器起播: 《${activeSeries.value?.series_title || ''}》 第 ${activeEpisodeIndex.value} 集, playEventOnly=true, duration=${duration.value}, readyState=${videoEl.value?.readyState ?? 'n/a'}`);
+      // resetControlsTimer 会按静默期决定是否唤醒控件：自动连播切集静默期内保持隐藏，用户主动起播则正常唤醒。
       resetControlsTimer();
     }
 
@@ -1968,7 +2022,8 @@ const app = createApp({
       danmakuEngine?.pause?.();
       if (navigator.mediaSession) navigator.mediaSession.playbackState = 'paused';
       saveProgressNow();
-      setControlsHidden(false);
+      // 自动连播切集间隙旧 video 可能触发 pause，锁存在期间不唤醒控件。
+      if (!autoAdvanceControlsLocked) setControlsHidden(false);
       clearTimeout(controlsHideTimer);
     }
 
@@ -2037,6 +2092,9 @@ const app = createApp({
     function onEnded(event) {
       if (event && event.target !== videoEl.value) return;
       console.log('[Player] 本集播放完成，正在无感自动切入下一集...');
+      // 仅当确实存在下一集时才上锁；末集保持原行为，避免遗留状态影响后续手动播放。
+      const hasNext = activeEpisodes.value.some(ep => ep.vid_index === activeEpisodeIndex.value + 1);
+      if (hasNext) lockControlsForAutoAdvance();
       playNextEpisode();
     }
 
@@ -2491,6 +2549,7 @@ const app = createApp({
           captureFrames();
           return;
         }
+        unlockControls();
         resetControlsTimer();
         const isSpace = e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.key?.toLowerCase() === 'k';
         if (isSpace) {
@@ -2614,7 +2673,7 @@ const app = createApp({
       document.removeEventListener?.('focusin', handleGlobalFocusIn);
       window.removeEventListener('pagehide', saveProgressNow);
       document.removeEventListener?.('fullscreenchange', fullscreenChanged);
-      clearTimeout(toastTimer); clearTimeout(osdTimer);
+      clearTimeout(toastTimer); clearTimeout(osdTimer); clearTimeout(episodeOsdTimer);
       setControlsHidden(false);
       clearTimeout(controlsHideTimer);
       if (navigator.mediaSession) for (const name of ['play', 'pause', 'previoustrack', 'nexttrack']) {
@@ -2625,7 +2684,7 @@ const app = createApp({
 
     return {
       savePreferences, danmakuEnabled, showDanmakuSettings, danmakuRows, danmakuOpacity, danmakuSpeed, danmakuLikesPriority, toggleLikesPriority, prioritizeDanmakuItems, estimateDanmakuWidth, calculateRequiredGap, danmakuStatus, danmakuLayer, danmakuColor, toggleDanmaku, loadDanmaku,
-      toastText, osdMessage, canSaveFrames, sidebarOpen, isScrubbing, previewTime, previewPercent, showPreview,
+      toastText, osdMessage, episodeOsd, showEpisodeOsd, canSaveFrames, sidebarOpen, isScrubbing, previewTime, previewPercent, showPreview,
       isFullscreen, isControlsHidden, resetControlsTimer, clearControlsTimer, setControlsHidden, handleWindowMouseMove,
       previewSeek, seekFromSlider, startScrubbing, finishScrubbing,
       viewMode,
