@@ -968,6 +968,17 @@ test('episode grid keeps short trailing groups aligned to the top of the sidebar
   assert.match(css, /^\.episode-grid\s*\{[^}]*^\s*align-content:\s*start;/m);
 });
 
+test('dropdown update lines wrap without breaking English words mid-word', () => {
+  const css = fs.readFileSync(require.resolve('../../src/client/css/app.css'), 'utf8');
+  const match = css.match(/^\.dropdown-update-line\s*\{([^}]*)\}/m);
+  assert.ok(match, '.dropdown-update-line rule must exist');
+  assert.match(match[1], /overflow-wrap:\s*break-word;/);
+  assert.doesNotMatch(match[1], /word-break:\s*break-all/);
+  const box = css.match(/^\.dropdown-update-result\s*\{([^}]*)\}/m);
+  assert.ok(box, '.dropdown-update-result rule must exist');
+  assert.match(box[1], /max-width:\s*\d+px;/);
+});
+
 test('index.html layout places favorite button to the left of sidebar-toggle-btn with state icons', () => {
   const path = require('node:path');
   const html = fs.readFileSync(path.resolve(__dirname, '../../src/client/index.html'), 'utf-8');

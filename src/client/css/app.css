@@ -313,10 +313,11 @@ html.platform-mac .app-header {
   line-height: 1.7;
   color: var(--text-dim);
   min-width: 220px;
+  max-width: 280px;
 }
 
 .dropdown-update-line {
-  word-break: break-all;
+  overflow-wrap: break-word;
 }
 
 .dropdown-update-line.ok {

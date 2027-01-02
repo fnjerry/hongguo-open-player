@@ -253,3 +253,46 @@ test('opening a path with no system launcher installed does not crash the server
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /alive 200/);
 });
+
+test('GET /api/system/update-check distinguishes rate limit errors and returns fallback release info', async t => {
+  const appUpdate = require('../../src/server/native/app-update');
+  const originalFetchLatestRelease = appUpdate.fetchLatestRelease;
+  t.after(() => { appUpdate.fetchLatestRelease = originalFetchLatestRelease; });
+
+  const { server, port } = await startServer(0);
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${port}`;
+  const home = await fetch(base);
+  const cookie = home.headers.getSetCookie().map(c => c.split(';')[0]).join('; ');
+  const options = { headers: { Cookie: cookie } };
+
+  appUpdate.fetchLatestRelease = async () => {
+    throw Object.assign(new Error('GitHub Releases 请求失败（HTTP 403）'), {
+      code: 'UPDATE_RATE_LIMITED',
+      rateLimited: true,
+    });
+  };
+  const rateRes = await fetch(`${base}/api/system/update-check`, options);
+  assert.equal(rateRes.status, 502);
+  assert.equal((await rateRes.json()).error, 'GitHub API 匿名请求已达限流上限，请稍后重试或切换网络节点');
+
+  appUpdate.fetchLatestRelease = async () => {
+    throw Object.assign(new Error('network down'), { code: 'UPDATE_CHECK_FAILED' });
+  };
+  const errRes = await fetch(`${base}/api/system/update-check`, options);
+  assert.equal(errRes.status, 502);
+  assert.equal((await errRes.json()).error, '检查更新失败，请确认本机可访问 GitHub 后重试');
+
+  appUpdate.fetchLatestRelease = async () => ({
+    tag_name: 'v1.19.0',
+    html_url: 'https://github.com/zfdang/hongguo-open-player/releases/tag/v1.19.0',
+    published_at: null,
+  });
+  const okRes = await fetch(`${base}/api/system/update-check`, options);
+  assert.equal(okRes.status, 200);
+  const data = await okRes.json();
+  assert.equal(data.latest, '1.19.0');
+  assert.equal(data.tag, 'v1.19.0');
+  assert.equal(data.releaseUrl, 'https://github.com/zfdang/hongguo-open-player/releases/tag/v1.19.0');
+  assert.equal(data.publishedAt, null);
+});

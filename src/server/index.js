@@ -118,7 +118,10 @@ app.get('/api/system/update-check', async (_req, res) => {
     res.json({ current, ...data });
   } catch (err) {
     logger.warn('API', `检查更新失败: ${err.message}`);
-    res.status(502).json({ error: '检查更新失败，请确认本机可访问 GitHub 后重试' });
+    const message = (err?.code === 'UPDATE_RATE_LIMITED' || err?.rateLimited)
+      ? 'GitHub API 匿名请求已达限流上限，请稍后重试或切换网络节点'
+      : '检查更新失败，请确认本机可访问 GitHub 后重试';
+    res.status(502).json({ error: message });
   }
 });
 
